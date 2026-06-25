@@ -11,6 +11,7 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/topojson/3.0.2/topojson.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/satellite.js/4.1.3/satellite.min.js"></script>
 
 <style>
   :root{
@@ -20,6 +21,7 @@
     --con:#ffc14d; --con-glow:#e8930f;
     --pln:#b39bff; --pln-glow:#7a5bff;
     --gw:#5ef2a0; --gw-glow:#1fc77a;
+    --sat:#aec6ff; --sat-glow:#6b8dff;
     --panel:rgba(9,14,22,0.82); --panel-line:rgba(120,150,190,0.16);
     --chip:rgba(255,255,255,0.04);
   }
@@ -59,6 +61,12 @@
   .chip.con .dot{background:var(--con);color:var(--con)}
   .chip.pln .dot{background:var(--pln);color:var(--pln)}
   .chip.gw .dot{background:var(--gw);color:var(--gw)}
+  .chip.sat .dot{background:var(--sat);color:var(--sat)}
+  .chip .ct{color:var(--ink-faint);font-size:11px;margin-left:-3px}
+  .chip.busy{opacity:.55;cursor:progress}
+  .leghead{font-family:"JetBrains Mono",monospace;font-size:9.5px;letter-spacing:.24em;text-transform:uppercase;
+    color:var(--ink-faint);opacity:.7;margin:2px 0 1px 4px;flex-basis:100%}
+  .legend .src{font-family:"JetBrains Mono",monospace;font-size:9px;color:var(--ink-faint);opacity:.6;margin:4px 0 0 4px;max-width:210px;line-height:1.5;flex-basis:100%}
   .chip[aria-pressed="false"]{opacity:.38}
   .chip[aria-pressed="false"] .dot{box-shadow:none}
   .chip:focus-visible{outline:2px solid var(--op);outline-offset:2px}
@@ -188,6 +196,7 @@
     .index .scroll{max-height:42vh}
     .idx-btn{top:auto !important;bottom:72px;left:12px}
     .legend{left:12px;bottom:120px;flex-direction:row;flex-wrap:wrap}
+    .legend .leghead,.legend .src{display:none}
     .hint{display:none}
     .zoomctl{right:12px;bottom:72px}
     .topbar{padding:14px 14px}
@@ -219,10 +228,14 @@
   </aside>
 
   <div class="legend" id="legend">
+    <div class="leghead">Layers</div>
+    <button class="chip sat" data-status="satellites" aria-pressed="true">Starlink Satellites <span class="ct" id="satCount">·</span> <span class="dot"></span></button>
+    <button class="chip gw"  data-status="gateway"     aria-pressed="true">Starlink Gateways <span class="dot"></span></button>
+    <div class="leghead">Facilities</div>
     <button class="chip op"  data-status="operational"  aria-pressed="true">Operational <span class="dot"></span></button>
     <button class="chip con" data-status="construction" aria-pressed="true">Building <span class="dot"></span></button>
     <button class="chip pln" data-status="planned"      aria-pressed="true">Planned <span class="dot"></span></button>
-    <button class="chip gw"  data-status="gateway"      aria-pressed="true">Starlink Gateway <span class="dot"></span></button>
+    <div class="src">Orbital data: CelesTrak · SGP4 via satellite.js</div>
   </div>
 
   <div class="hint">
@@ -417,7 +430,7 @@
   let rotation=[98,-34,0], velocity=[-0.05,0], lastInteract=0;
   let zoom=1; const ZOOM_MIN=0.85, ZOOM_MAX=120;
   let selected=null, hovered=null;
-  const active={operational:true,construction:true,planned:true,gateway:true};
+  const active={operational:true,construction:true,planned:true,gateway:true,satellites:true};
   const projCache=new Map();
   let tween=null;
   const pointers=new Map(); let dragging=false,lastX=0,lastY=0,moved=0,pinch=null;
@@ -478,6 +491,8 @@
     const limb=ctx.createRadialGradient(cx,cy,R*0.6,cx,cy,R);
     limb.addColorStop(0,"rgba(0,0,0,0)");limb.addColorStop(1,"rgba(0,0,0,0.38)");
     ctx.save();ctx.beginPath();ctx.arc(cx,cy,R,0,Math.PI*2);ctx.clip();ctx.fillStyle=limb;ctx.fillRect(cx-R,cy-R,R*2,R*2);ctx.restore();
+
+    drawSats(cx,cy,R);
 
     const center=[-rotation[0],-rotation[1]]; projCache.clear();
     const pulse=reduceMotion?1:(0.5+0.5*Math.sin(now/620));
@@ -616,6 +631,7 @@
 
   legend.addEventListener("click",e=>{const chip=e.target.closest(".chip");if(!chip)return;
     const s=chip.dataset.status;active[s]=!active[s];chip.setAttribute("aria-pressed",active[s]?"true":"false");
+    if(s==="satellites"&&active.satellites&&!satReady&&!satLoading)loadSats();
     if(selected&&!active[selected.status])closePanel(); buildIndex(); updateCount();});
 
   function buildIndex(){
@@ -643,12 +659,103 @@
   idxBtn.addEventListener("click",()=>toggleIndex());
   window.addEventListener("keydown",e=>{if(e.key==="Escape"){closePanel();toggleIndex(false);}});
 
+  // ---- live Starlink satellites (TLE + SGP4 via satellite.js) ----
+  const D2R=Math.PI/180, EARTH_R=6371;
+  let satReady=false, satLoading=false, satN=0;
+  let satVX=null, satVY=null, satVZ=null, satAlt=null, satrecs=null;
+  let satTimer=null;
+  const satCountEl=document.getElementById("satCount");
+  const TLE_URL="https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle";
+  const TLE_SOURCES=[ TLE_URL, "https://api.allorigins.win/raw?url="+encodeURIComponent(TLE_URL) ];
+  const CACHE_KEY="starlink_tle_v1", CACHE_TS="starlink_tle_v1_ts", CACHE_MAX=2*3600*1000;
+
+  function setSatChip(t){ if(satCountEl) satCountEl.textContent=t; }
+  function fmt(n){ return n.toLocaleString(); }
+
+  function cacheGet(){ try{ const ts=+localStorage.getItem(CACHE_TS);
+    if(ts && Date.now()-ts<CACHE_MAX){ const t=localStorage.getItem(CACHE_KEY); if(t&&t.length>500) return t; } }catch(e){} return null; }
+  function cacheSet(t){ try{ localStorage.setItem(CACHE_KEY,t); localStorage.setItem(CACHE_TS,""+Date.now()); }catch(e){} }
+
+  async function fetchTLE(){
+    const cached=cacheGet(); if(cached) return cached;
+    for(const u of TLE_SOURCES){
+      try{ const r=await fetch(u,{cache:"no-store"}); if(!r.ok) continue;
+        const t=await r.text(); if(t && t.indexOf("1 ")>=0 && t.length>500){ cacheSet(t); return t; } }catch(e){}
+    }
+    return null;
+  }
+
+  function parseTLE(text){
+    const lines=text.replace(/\r/g,"").split("\n");
+    const recs=[];
+    for(let i=0;i+2<lines.length;i++){
+      const a=lines[i], b=lines[i+1], c=lines[i+2];
+      if(b && c && b[0]==="1" && c[0]==="2"){
+        try{ const sr=satellite.twoline2satrec(b.trim(),c.trim()); if(sr && !sr.error) recs.push(sr); }catch(e){}
+        i+=2;
+      }
+    }
+    return recs;
+  }
+
+  function propagateSats(){
+    if(!satrecs) return;
+    const now=new Date(); let gmst;
+    try{ gmst=satellite.gstime(now); }catch(e){ return; }
+    let j=0;
+    for(let k=0;k<satrecs.length;k++){
+      let pv; try{ pv=satellite.propagate(satrecs[k],now); }catch(e){ continue; }
+      if(!pv||!pv.position) continue;
+      const p=pv.position; if(!isFinite(p.x)||!isFinite(p.y)||!isFinite(p.z)) continue;
+      let gd; try{ gd=satellite.eciToGeodetic(p,gmst); }catch(e){ continue; }
+      const lat=gd.latitude, lon=gd.longitude, h=gd.height;
+      if(!isFinite(lat)||!isFinite(lon)||!isFinite(h)||h<80||h>2200) continue;
+      const cl=Math.cos(lat);
+      satVX[j]=cl*Math.cos(lon); satVY[j]=cl*Math.sin(lon); satVZ[j]=Math.sin(lat);
+      satAlt[j]=(EARTH_R+h)/EARTH_R; j++;
+    }
+    satN=j;
+  }
+
+  async function loadSats(){
+    if(satReady||satLoading) return; satLoading=true; setSatChip("loading…");
+    if(typeof satellite==="undefined"){ setSatChip("unavailable"); satLoading=false; return; }
+    const text=await fetchTLE();
+    if(!text){ setSatChip("unavailable"); satLoading=false; return; }
+    satrecs=parseTLE(text);
+    if(!satrecs.length){ setSatChip("unavailable"); satLoading=false; return; }
+    const n=satrecs.length;
+    satVX=new Float32Array(n); satVY=new Float32Array(n); satVZ=new Float32Array(n); satAlt=new Float32Array(n);
+    propagateSats(); satReady=true; satLoading=false; setSatChip(fmt(satN));
+    if(!satTimer) satTimer=setInterval(()=>{ propagateSats(); setSatChip(fmt(satN)); }, 1000);
+  }
+
+  function drawSats(cx,cy,scale){
+    if(!active.satellites||!satReady||!satN) return;
+    const L=rotation[0]*D2R, P=rotation[1]*D2R;
+    const cosL=Math.cos(L),sinL=Math.sin(L),cosP=Math.cos(P),sinP=Math.sin(P);
+    const s=Math.min(2.2, 1.05+0.10*zoom), h=s/2;
+    ctx.save(); ctx.fillStyle="#aec6ff"; ctx.globalAlpha=0.8;
+    for(let i=0;i<satN;i++){
+      const vx=satVX[i],vy=satVY[i],vz=satVZ[i];
+      const x1=vx*cosL - vy*sinL, z1=vz;
+      const ux=x1*cosP - z1*sinP;
+      if(ux<=-0.015) continue;            // behind the Earth
+      const uy=vx*sinL + vy*cosL;
+      const uz=x1*sinP + z1*cosP;
+      const af=satAlt[i]*scale;
+      ctx.fillRect(cx+af*uy-h, cy-af*uz-h, s, s);
+    }
+    ctx.restore();
+  }
+
   function startGlobe(){
     projection=d3.geoOrthographic().clipAngle(90).precision(0.4);
     path=d3.geoPath(projection,ctx);
     resize(); window.addEventListener("resize",resize);
     if(document.fonts&&document.fonts.ready)document.fonts.ready.then(positionControls);
     buildIndex(); updateCount(); overlay.classList.add("hide"); requestAnimationFrame(frame);
+    setTimeout(loadSats, 400);
   }
   function showError(msg){loader.innerHTML='<div class="err"><h4>Couldn\'t load map libraries</h4><p>'+msg+
     '</p><button id="retry">Retry</button></div>';document.getElementById("retry").addEventListener("click",()=>location.reload());}
