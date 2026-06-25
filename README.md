@@ -202,7 +202,7 @@
   <header class="topbar">
     <div class="brand">
       <p class="eyebrow">Ground Systems · Earth</p>
-      <h1><b>SpaceX</b> Facility Map</h1>
+      <h1><b>SpaceX</b> Infrastructure Map</h1>
       <p class="sub">Launch, production, test, and operations sites, plus a sample of the Starlink gateway network. Drag to spin; scroll, pinch, the buttons, or double-click to zoom.</p>
     </div>
     <div class="counter"><div class="n" id="siteCount">0</div><div class="l">Sites Shown</div></div>
